@@ -7,6 +7,15 @@
 (define-map rental-expiry uint uint)
 (define-map rental-prices uint uint)
 (define-map token-metadata uint {name: (string-ascii 50), description: (string-ascii 200)})
+(define-map auction-info uint {
+  start-block: uint,
+  end-block: uint,
+  min-bid: uint,
+  duration: uint,
+  active: bool
+})
+(define-map auction-bids uint {bidder: principal, amount: uint})
+(define-map auction-bid-history uint (list 20 {bidder: principal, amount: uint, block: uint}))
 
 (define-constant contract-owner tx-sender)
 (define-constant err-owner-only (err u100))
@@ -18,6 +27,11 @@
 (define-constant err-rental-expired (err u106))
 (define-constant err-not-renter (err u107))
 (define-constant err-transfer-failed (err u108))
+(define-constant err-auction-not-found (err u109))
+(define-constant err-auction-ended (err u110))
+(define-constant err-auction-not-ended (err u111))
+(define-constant err-bid-too-low (err u112))
+(define-constant err-auction-active (err u113))
 
 (define-read-only (get-last-token-id)
   (- (var-get next-token-id) u1)
@@ -49,6 +63,25 @@
 
 (define-read-only (get-token-metadata (token-id uint))
   (map-get? token-metadata token-id)
+)
+
+(define-read-only (get-auction-info (token-id uint))
+  (map-get? auction-info token-id)
+)
+
+(define-read-only (get-current-bid (token-id uint))
+  (map-get? auction-bids token-id)
+)
+
+(define-read-only (get-bid-history (token-id uint))
+  (map-get? auction-bid-history token-id)
+)
+
+(define-read-only (is-auction-active (token-id uint))
+  (match (map-get? auction-info token-id)
+    info (and (get active info) (>= stacks-block-height (get start-block info)) (<= stacks-block-height (get end-block info)))
+    false
+  )
 )
 
 (define-read-only (is-rental-active (token-id uint))
@@ -155,6 +188,87 @@
     (asserts! (not (is-rental-active token-id)) err-already-rented)
     (map-delete rental-prices token-id)
     (ok true))
+)
+
+(define-public (start-rental-auction (token-id uint) (min-bid uint) (duration-blocks uint) (rental-duration uint))
+  (let ((owner (map-get? token-owners token-id)))
+    (asserts! (is-some owner) err-token-not-found)
+    (asserts! (is-eq tx-sender (unwrap-panic owner)) err-not-token-owner)
+    (asserts! (not (is-rental-active token-id)) err-already-rented)
+    (asserts! (not (is-auction-active token-id)) err-auction-active)
+    (map-set auction-info token-id {
+      start-block: stacks-block-height,
+      end-block: (+ stacks-block-height duration-blocks),
+      min-bid: min-bid,
+      duration: rental-duration,
+      active: true
+    })
+    (map-set auction-bid-history token-id (list))
+    (ok true))
+)
+
+(define-public (place-bid (token-id uint) (bid-amount uint))
+  (let ((auction (map-get? auction-info token-id))
+        (current-bid (map-get? auction-bids token-id))
+        (owner (map-get? token-owners token-id)))
+    (asserts! (is-some auction) err-auction-not-found)
+    (asserts! (is-some owner) err-token-not-found)
+    (asserts! (not (is-eq tx-sender (unwrap-panic owner))) err-not-token-owner)
+    (asserts! (is-auction-active token-id) err-auction-ended)
+    (let ((auction-data (unwrap-panic auction)))
+      (asserts! (>= bid-amount (get min-bid auction-data)) err-bid-too-low)
+      (match current-bid
+        existing-bid 
+          (begin
+            (asserts! (> bid-amount (get amount existing-bid)) err-bid-too-low)
+            (try! (stx-transfer? (get amount existing-bid) (as-contract tx-sender) (get bidder existing-bid))))
+        true)
+      (try! (stx-transfer? bid-amount tx-sender (as-contract tx-sender)))
+      (map-set auction-bids token-id {bidder: tx-sender, amount: bid-amount})
+      (let ((current-history (default-to (list) (map-get? auction-bid-history token-id))))
+        (map-set auction-bid-history token-id 
+          (unwrap-panic (as-max-len? 
+            (append current-history {bidder: tx-sender, amount: bid-amount, block: stacks-block-height}) 
+            u20))))
+      (ok true)))
+)
+
+(define-public (finalize-auction (token-id uint))
+  (let ((auction (map-get? auction-info token-id))
+        (winning-bid (map-get? auction-bids token-id))
+        (owner (map-get? token-owners token-id)))
+    (asserts! (is-some auction) err-auction-not-found)
+    (asserts! (is-some owner) err-token-not-found)
+    (let ((auction-data (unwrap-panic auction)))
+      (asserts! (> stacks-block-height (get end-block auction-data)) err-auction-not-ended)
+      (asserts! (get active auction-data) err-auction-ended)
+      (match winning-bid
+        bid 
+          (begin
+            (try! (stx-transfer? (get amount bid) (as-contract tx-sender) (unwrap-panic owner)))
+            (map-set token-renters token-id (get bidder bid))
+            (map-set rental-expiry token-id (+ stacks-block-height (get duration auction-data))))
+        true)
+      (map-set auction-info token-id (merge auction-data {active: false}))
+      (map-delete auction-bids token-id)
+      (ok true)))
+)
+
+(define-public (cancel-auction (token-id uint))
+  (let ((auction (map-get? auction-info token-id))
+        (current-bid (map-get? auction-bids token-id))
+        (owner (map-get? token-owners token-id)))
+    (asserts! (is-some auction) err-auction-not-found)
+    (asserts! (is-some owner) err-token-not-found)
+    (asserts! (is-eq tx-sender (unwrap-panic owner)) err-not-token-owner)
+    (let ((auction-data (unwrap-panic auction)))
+      (asserts! (get active auction-data) err-auction-ended)
+      (match current-bid
+        bid (try! (stx-transfer? (get amount bid) (as-contract tx-sender) (get bidder bid)))
+        true)
+      (map-set auction-info token-id (merge auction-data {active: false}))
+      (map-delete auction-bids token-id)
+      (ok true)))
 )
 
 (define-public (get-rental-info (token-id uint))

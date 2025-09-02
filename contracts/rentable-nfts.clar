@@ -37,6 +37,8 @@
 (define-constant err-auction-active (err u113))
 (define-constant err-invalid-royalty-rate (err u114))
 (define-constant err-creator-not-found (err u115))
+(define-constant err-batch-limit-exceeded (err u116))
+(define-constant err-batch-operation-failed (err u117))
 
 (define-read-only (get-last-token-id)
   (- (var-get next-token-id) u1)
@@ -319,6 +321,59 @@
     (try! (stx-transfer? earnings (as-contract tx-sender) tx-sender))
     (map-set creator-earnings token-id u0)
     (ok earnings))
+)
+
+(define-private (batch-mint-helper (recipient-name-desc {recipient: principal, name: (string-ascii 50), description: (string-ascii 200)}) (acc {success: bool, tokens: (list 50 uint)}))
+  (if (get success acc)
+    (match (mint-nft (get recipient recipient-name-desc) (get name recipient-name-desc) (get description recipient-name-desc))
+      token-id (let ((current-tokens (get tokens acc)))
+                 {success: true, 
+                  tokens: (unwrap-panic (as-max-len? (append current-tokens token-id) u50))})
+      error {success: false, tokens: (get tokens acc)})
+    acc)
+)
+
+(define-private (batch-transfer-helper (transfer-data {token-id: uint, sender: principal, recipient: principal}) (acc {success: bool, count: uint}))
+  (if (get success acc)
+    (match (transfer (get token-id transfer-data) (get sender transfer-data) (get recipient transfer-data))
+      result {success: true, count: (+ (get count acc) u1)}
+      error {success: false, count: (get count acc)})
+    acc)
+)
+
+(define-private (batch-price-helper (price-data {token-id: uint, price: uint}) (acc {success: bool, count: uint}))
+  (if (get success acc)
+    (match (set-rental-price (get token-id price-data) (get price price-data))
+      result {success: true, count: (+ (get count acc) u1)}
+      error {success: false, count: (get count acc)})
+    acc)
+)
+
+(define-public (batch-mint (recipients-data (list 50 {recipient: principal, name: (string-ascii 50), description: (string-ascii 200)})))
+  (let ((batch-size (len recipients-data)))
+    (asserts! (<= batch-size u50) err-batch-limit-exceeded)
+    (let ((result (fold batch-mint-helper recipients-data {success: true, tokens: (list)})))
+      (if (get success result)
+        (ok (get tokens result))
+        err-batch-operation-failed)))
+)
+
+(define-public (batch-transfer (transfers-data (list 20 {token-id: uint, sender: principal, recipient: principal})))
+  (let ((batch-size (len transfers-data)))
+    (asserts! (<= batch-size u20) err-batch-limit-exceeded)
+    (let ((result (fold batch-transfer-helper transfers-data {success: true, count: u0})))
+      (if (get success result)
+        (ok (get count result))
+        err-batch-operation-failed)))
+)
+
+(define-public (batch-set-rental-prices (price-data (list 30 {token-id: uint, price: uint})))
+  (let ((batch-size (len price-data)))
+    (asserts! (<= batch-size u30) err-batch-limit-exceeded)
+    (let ((result (fold batch-price-helper price-data {success: true, count: u0})))
+      (if (get success result)
+        (ok (get count result))
+        err-batch-operation-failed)))
 )
 
 (define-public (get-rental-info (token-id uint))

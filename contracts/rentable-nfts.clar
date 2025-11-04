@@ -7,6 +7,7 @@
 (define-map rental-expiry uint uint)
 (define-map rental-prices uint uint)
 (define-map token-metadata uint {name: (string-ascii 50), description: (string-ascii 200)})
+(define-map token-uris uint (string-ascii 256))
 (define-map auction-info uint {
   start-block: uint,
   end-block: uint,
@@ -50,7 +51,7 @@
 )
 
 (define-read-only (get-token-uri (token-id uint))
-  (ok none)
+  (ok (map-get? token-uris token-id))
 )
 
 (define-read-only (get-owner (token-id uint))
@@ -146,6 +147,13 @@
     (var-set next-token-id (+ token-id u1))
     (ok token-id))
 )
+
+(define-public (set-token-uri (token-id uint) (uri (string-ascii 256)))
+  (let ((owner (map-get? token-owners token-id)))
+    (asserts! (is-some owner) err-token-not-found)
+    (asserts! (is-eq tx-sender (unwrap-panic owner)) err-not-token-owner)
+    (map-set token-uris token-id uri)
+    (ok true)))
 
 (define-public (transfer (token-id uint) (sender principal) (recipient principal))
   (begin
